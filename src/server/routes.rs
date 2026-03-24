@@ -4,7 +4,7 @@ use tower_http::cors::CorsLayer;
 use crate::storage::ChunkedStorage;
 use crate::server::handlers;
 
-pub fn configure(storage: ChunkedStorage, cors: CorsLayer) -> Router {
+pub(crate) fn configure(storage: ChunkedStorage, cors: CorsLayer) -> Router {
     Router::new()
         .route("/{*path}", any(handlers::route_handler))
         .layer(cors)

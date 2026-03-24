@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, RwLock};
 
 #[derive(Clone)]
 pub struct StoredData{
-    pub chunks : Arc<RwLock<Vec<u8>>>,
+    pub chunks : Arc<RwLock<Vec<bytes::Bytes>>>,
     pub notifier : broadcast::Sender<usize>,
     pub is_finished : Arc<AtomicBool>
 }

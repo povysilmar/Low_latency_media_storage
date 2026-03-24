@@ -1,12 +1,10 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use async_stream::stream;
 use axum::body::{Body, BodyDataStream};
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
-use tokio::time::timeout;
 use tracing::{error, info, warn};
 use crate::storage::{ChunkedStorage, StoredData};
 
@@ -30,9 +28,13 @@ pub(crate) async fn list_handler(Path(path): Path<String>,
 }
 
 pub(crate) async fn delete_handler(Path(path): Path<String>,
-                                   State(_storage): State<ChunkedStorage>) -> axum::response::Response {
-    warn!("DELETE not implemented for {path}");
-    (StatusCode::NO_CONTENT, path).into_response()
+                                   State(storage): State<ChunkedStorage>) -> axum::response::Response {
+    info!("Deleting data at {path}");
+
+    storage.remove(&path);
+
+    info!("Data deleted at {path}");
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub(crate) async fn put_handler(
@@ -45,7 +47,6 @@ pub(crate) async fn put_handler(
 
     let data = StoredData::new();
     storage.insert(path.clone(), data.clone());
-    let mut len : usize = 0;
 
 
     info!("Started writing data to {path}");
@@ -55,15 +56,14 @@ pub(crate) async fn put_handler(
         match chunk {
             Ok(chunk) => {
 
-
-                let chunk_len = chunk.len();
+                let chunks_len =
                 {
                     let mut write_lock = data.chunks.write().await;
-                    write_lock.extend_from_slice(&chunk);
-                }
+                    write_lock.push(chunk);
+                    write_lock.len()
+                };
 
-                len += chunk_len;
-                let _ = data.notifier.send(len);
+                let _ = data.notifier.send(chunks_len);
 
             }
             Err(e) => {
@@ -76,7 +76,7 @@ pub(crate) async fn put_handler(
     info!("Finished writing data to {path}");
 
     data.is_finished.store(true, Ordering::Release);
-    let _ = data.notifier.send(len);
+    let _ = data.notifier.send(0);
 
     StatusCode::CREATED.into_response()
 }
@@ -98,7 +98,7 @@ pub(crate) async fn get_handler(Path(path): Path<String>, State(storage): State<
     };
     let data = data_temp.clone();
     let mut rx = data.notifier.subscribe();
-    let mut cursor = 0;
+    let mut chunk_index = 0;
 
     let str = stream! {
         loop{
@@ -106,8 +106,8 @@ pub(crate) async fn get_handler(Path(path): Path<String>, State(storage): State<
                 let curr = data.chunks.read().await;
                 let is_done = data.is_finished.load(Ordering::Acquire);
 
-                if cursor < curr.len() {
-                    let part = bytes::Bytes::copy_from_slice(&curr[cursor..]);
+                if chunk_index < curr.len() {
+                    let part = curr[chunk_index].clone();
                     (Some(part), is_done)
                 }
                 else{
@@ -116,8 +116,9 @@ pub(crate) async fn get_handler(Path(path): Path<String>, State(storage): State<
             };
 
             if let Some(b) = buffer {
-                cursor+= b.len();
+                chunk_index+=1;
                 yield Ok::<_, std::io::Error>(b);
+                continue;
             }
 
             if finished {

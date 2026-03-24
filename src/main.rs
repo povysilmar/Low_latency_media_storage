@@ -7,5 +7,6 @@ async fn main() {
     tracing_subscriber::fmt()
         .init();
 
-    create_app().await;
+    let addr = "0.0.0.0:8080";
+    create_app(addr).await;
 }

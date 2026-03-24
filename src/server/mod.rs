@@ -1,31 +1,26 @@
 use std::sync::Arc;
 use dashmap::DashMap;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{CorsLayer};
 use tracing::info;
 use crate::storage::ChunkedStorage;
+use tokio::net::TcpListener;
 
 mod routes;
 mod handlers;
+mod runner;
 
-pub async  fn create_app() {
+pub async  fn create_app(addr: &str) {
     let storage : ChunkedStorage = Arc::new(DashMap::new());
 
-    start_server(storage).await;
+    start_server(storage, addr).await;
 }
 
-async fn start_server(storage: ChunkedStorage) {
-    info!("Starting server");
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
-    info!("Listening on http://localhost:8080");
+async fn start_server(storage: ChunkedStorage, addr: &str) {
+    let listener = TcpListener::bind(addr).await.unwrap();
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let app = routes::configure(storage, CorsLayer::permissive());
 
-    let app = routes::configure(storage, cors);
+    info!("Listening on http://{addr}");
 
-    axum::serve(listener, app).await.unwrap();
-
-    info!("Server stopped");
+    runner::serve(listener, app).await;
 }
