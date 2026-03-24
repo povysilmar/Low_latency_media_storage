@@ -1,15 +1,20 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use async_stream::stream;
-use axum::body::Body;
+use axum::body::{Body, BodyDataStream};
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 use crate::storage::{ChunkedStorage, StoredData};
 
 
-pub(crate) async fn route_handler(State(storage): State<ChunkedStorage>, method: Method, Path(path): Path<String>, body : Body) -> axum::response::Response {
+pub(crate) async fn route_handler(State(storage): State<ChunkedStorage>,
+                                  method: Method,
+                                  Path(path): Path<String>,
+                                  body : Body) -> axum::response::Response {
     match method {
         Method::GET => get_handler(Path(path), State(storage)).await,
         Method::PUT => put_handler(Path(path), State(storage), body).await,
@@ -19,13 +24,15 @@ pub(crate) async fn route_handler(State(storage): State<ChunkedStorage>, method:
     }
 }
 
-pub(crate) async fn list_handler(Path(path): Path<String>, State(_storage): State<ChunkedStorage>) -> axum::response::Response{
+pub(crate) async fn list_handler(Path(path): Path<String>,
+                                 State(_storage): State<ChunkedStorage>) -> axum::response::Response {
     (StatusCode::NOT_IMPLEMENTED, path).into_response()
 }
 
-pub(crate) async fn delete_handler(Path(path): Path<String>, State(_storage): State<ChunkedStorage>) -> axum::response::Response {
+pub(crate) async fn delete_handler(Path(path): Path<String>,
+                                   State(_storage): State<ChunkedStorage>) -> axum::response::Response {
     warn!("DELETE not implemented for {path}");
-    (StatusCode::NOT_IMPLEMENTED, path).into_response()
+    (StatusCode::NO_CONTENT, path).into_response()
 }
 
 pub(crate) async fn put_handler(
@@ -34,17 +41,21 @@ pub(crate) async fn put_handler(
     body : Body
 ) -> axum::response::Response {
 
-    let mut stream = body.into_data_stream();
+    let mut stream : BodyDataStream = body.into_data_stream();
+
     let data = StoredData::new();
     storage.insert(path.clone(), data.clone());
     let mut len : usize = 0;
 
-    info!("Started writing data to {path}, pid: {:?}", std::thread::current().id());
+
+    info!("Started writing data to {path}");
 
     while let Some(chunk) =  stream.next().await
     {
         match chunk {
             Ok(chunk) => {
+
+
                 let chunk_len = chunk.len();
                 {
                     let mut write_lock = data.chunks.write().await;
@@ -53,14 +64,6 @@ pub(crate) async fn put_handler(
 
                 len += chunk_len;
                 let _ = data.notifier.send(len);
-
-                if path.ends_with(".mpd") && String::from_utf8_lossy(&chunk).contains("</MPD>") {
-                    break;
-                }
-
-                if path.ends_with("init-stream0.m4s") {
-                    break;
-                }
 
             }
             Err(e) => {
