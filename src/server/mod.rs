@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use dashmap::DashMap;
 use tower_http::cors::{CorsLayer};
-use tracing::info;
+use tracing::{error, info};
 use crate::storage::ChunkedStorage;
 use tokio::net::TcpListener;
 
@@ -16,7 +16,13 @@ pub async  fn create_app(addr: &str) {
 }
 
 async fn start_server(storage: ChunkedStorage, addr: &str) {
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!("Failed to bind to {addr}: {err}");
+            return;
+        },
+    };
 
     let app = routes::configure(storage, CorsLayer::permissive());
 

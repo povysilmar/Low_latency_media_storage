@@ -68,7 +68,7 @@ pub(crate) async fn put_handler(
             }
             Err(e) => {
                 error!("Error reading chunk: {}", e);
-                break;
+                return StatusCode::BAD_REQUEST.into_response();
             }
         };
     }
@@ -84,12 +84,6 @@ pub(crate) async fn put_handler(
 pub(crate) async fn get_handler(Path(path): Path<String>, State(storage): State<ChunkedStorage>) -> axum::response::Response {
 
     info!("Started reading data from {path}");
-
-    let content_type = if path.ends_with(".mpd") {
-        "application/dash+xml"
-    } else {
-        "video/mp4"
-    };
 
     let Some(data_temp) = storage.get(&path) else
     {
@@ -139,9 +133,11 @@ pub(crate) async fn get_handler(Path(path): Path<String>, State(storage): State<
         }
     };
 
-    axum::response::Response::builder()
+    match axum::response::Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, content_type)
         .body(Body::from_stream(str))
-        .unwrap()
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
