@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use async_stream::stream;
 use axum::body::{Body, BodyDataStream};
@@ -6,25 +7,89 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use tracing::{error, info, warn};
-use crate::storage::{ChunkedStorage, StoredData};
+use crate::storage::{ChunkedStorage, AppState, StoredData, StoredPaths, add_file, get_subtree};
 
 
-pub(crate) async fn route_handler(State(storage): State<ChunkedStorage>,
+pub(crate) async fn route_handler(State(state): State<AppState>,
                                   method: Method,
                                   Path(path): Path<String>,
                                   body : Body) -> axum::response::Response {
     match method {
-        Method::GET => get_handler(Path(path), State(storage)).await,
-        Method::PUT => put_handler(Path(path), State(storage), body).await,
-        Method::DELETE => delete_handler(Path(path), State(storage)).await,
-        m if m.as_str() == "LIST" => list_handler(Path(path), State(storage)).await,
+        Method::GET => get_handler(Path(path), State(state.storage)).await,
+        Method::PUT => put_handler(Path(path), State(state), body).await,
+        Method::DELETE => delete_handler(Path(path), State(state.storage)).await,
+        m if m.as_str() == "LIST" => list_handler(Path(path), State(state.stored_paths)).await,
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response()
     }
 }
 
+pub(crate) async fn no_route_handler(State(state): State<AppState>,
+                                     method: Method) -> axum::response::Response {
+    match method {
+        m if m.as_str() == "LIST" => list_handler(Path("/".to_string()), State(state.stored_paths)).await,
+        _ => ( StatusCode::METHOD_NOT_ALLOWED, format!("Cannot call {method} on root path")).into_response()
+    }
+}
+
 pub(crate) async fn list_handler(Path(path): Path<String>,
-                                 State(_storage): State<ChunkedStorage>) -> axum::response::Response {
-    (StatusCode::NOT_IMPLEMENTED, path).into_response()
+                                 State(stored_paths): State<StoredPaths>) -> axum::response::Response {
+
+    let is_prefix = path.ends_with('*');
+
+    let (dir, last) = if is_prefix {
+        match path.rsplit_once('/') {
+        Some((dir, last)) => (dir.trim_end_matches('/').to_string(), last.trim_end_matches('*').to_string()),
+        None => ("".to_string(), path.trim_end_matches('*').to_string()),
+        }
+    } else {
+        (path.trim_end_matches('/').to_string(), String::new())
+    };
+
+    let subtree = get_subtree(stored_paths, &dir).await;
+
+    let str = stream! {
+        if let Some(subtree) = subtree {
+            if !is_prefix {
+                for file in subtree.content {
+                    let item = format!("{}/{}\n", subtree.path, file);
+                    yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
+                }
+            } else {
+                for file in subtree.content.range(last.clone()..){
+                    if !file.starts_with(&last) {
+                        break;
+                    }
+                    let item = format!("{}/{}\n", subtree.path, file);
+                    yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
+                }
+
+                let mut queue = VecDeque::new();
+                for (dir, child) in subtree.next.range(last.clone()..){
+                    if !dir.starts_with(&last) {
+                        break;
+                    }
+                    queue.push_back(child.clone());
+                }
+
+                while let Some(child) = queue.pop_front() {
+                    for file in child.content {
+                        let item = format!("{}/{}\n", child.path, file);
+                        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
+                    }
+                    for next in child.next.values() {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+    };
+    match axum::response::Response::builder()
+    .status(StatusCode::OK)
+    .body(Body::from_stream(str))
+    {
+    Ok(response) => response,
+    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub(crate) async fn delete_handler(Path(path): Path<String>,
@@ -39,10 +104,12 @@ pub(crate) async fn delete_handler(Path(path): Path<String>,
 
 pub(crate) async fn put_handler(
     Path(path): Path<String>,
-    State(storage): State<ChunkedStorage>,
+    State(state): State<AppState>,
     body : Body
 ) -> axum::response::Response {
 
+    let storage = state.storage;
+    let stored_paths = state.stored_paths;
     let mut stream : BodyDataStream = body.into_data_stream();
 
     let data = StoredData::new();
@@ -73,6 +140,7 @@ pub(crate) async fn put_handler(
         };
     }
 
+    add_file(stored_paths, &path).await;
     info!("Finished writing data to {path}");
 
     data.is_finished.store(true, Ordering::Release);
