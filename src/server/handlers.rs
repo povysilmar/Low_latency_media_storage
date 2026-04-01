@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use tracing::{error, info, warn};
-use crate::storage::{ChunkedStorage, AppState, StoredData, StoredPaths, add_file, get_subtree};
+use crate::storage::{ChunkedStorage, AppState, StoredData, add_file, get_subtree, remove_file, PathStorage};
 
 
 pub(crate) async fn route_handler(State(state): State<AppState>,
@@ -17,7 +17,7 @@ pub(crate) async fn route_handler(State(state): State<AppState>,
     match method {
         Method::GET => get_handler(Path(path), State(state.storage)).await,
         Method::PUT => put_handler(Path(path), State(state), body).await,
-        Method::DELETE => delete_handler(Path(path), State(state.storage)).await,
+        Method::DELETE => delete_handler(Path(path), State(state)).await,
         m if m.as_str() == "LIST" => list_handler(Path(path), State(state.stored_paths)).await,
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response()
     }
@@ -32,7 +32,7 @@ pub(crate) async fn no_route_handler(State(state): State<AppState>,
 }
 
 pub(crate) async fn list_handler(Path(path): Path<String>,
-                                 State(stored_paths): State<StoredPaths>) -> axum::response::Response {
+                                 State(stored_paths): State<PathStorage>) -> axum::response::Response {
 
     let is_prefix = path.ends_with('*');
 
@@ -50,33 +50,41 @@ pub(crate) async fn list_handler(Path(path): Path<String>,
     let str = stream! {
         if let Some(subtree) = subtree {
             if !is_prefix {
-                for file in subtree.content {
+                let files : Vec<String> = subtree.content.read().await.iter().cloned().collect();
+                for file in files {
                     let item = format!("{}/{}\n", subtree.path, file);
                     yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
                 }
             } else {
-                for file in subtree.content.range(last.clone()..){
-                    if !file.starts_with(&last) {
-                        break;
-                    }
-                    let item = format!("{}/{}\n", subtree.path, file);
-                    yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
+                let files : Vec<String> = subtree.content.read().await
+                    .range(last.clone()..)
+                    .take_while(|f| f.starts_with(&last))
+                    .cloned()
+                    .collect();
+
+                for file in files {
+                        let item = format!("{}/{}\n", subtree.path, file);
+                        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
                 }
 
                 let mut queue = VecDeque::new();
-                for (dir, child) in subtree.next.range(last.clone()..){
-                    if !dir.starts_with(&last) {
-                        break;
-                    }
+                let children : Vec<PathStorage> = subtree.next.read().await
+                    .range(last.clone()..)
+                    .take_while(|(dir, _)| dir.starts_with(&last))
+                    .map(|(_, child)| child.clone())
+                    .collect();
+                for child in children{
                     queue.push_back(child.clone());
                 }
 
                 while let Some(child) = queue.pop_front() {
-                    for file in child.content {
+                    let files : Vec<String> = child.content.read().await.iter().cloned().collect();
+                    for file in files {
                         let item = format!("{}/{}\n", child.path, file);
                         yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(item));
                     }
-                    for next in child.next.values() {
+                    let next_children: Vec<PathStorage> = child.next.read().await.values().cloned().collect();
+                    for next in next_children {
                         queue.push_back(next.clone());
                     }
                 }
@@ -93,10 +101,14 @@ pub(crate) async fn list_handler(Path(path): Path<String>,
 }
 
 pub(crate) async fn delete_handler(Path(path): Path<String>,
-                                   State(storage): State<ChunkedStorage>) -> axum::response::Response {
+                                   State(state): State<AppState>) -> axum::response::Response {
     info!("Deleting data at {path}");
 
+    let storage = state.storage;
+    let stored_paths = state.stored_paths;
+
     storage.remove(&path);
+    remove_file(stored_paths, &path).await;
 
     info!("Data deleted at {path}");
     StatusCode::NO_CONTENT.into_response()
@@ -114,7 +126,7 @@ pub(crate) async fn put_handler(
 
     let data = StoredData::new();
     storage.insert(path.clone(), data.clone());
-
+    add_file(stored_paths.clone(), &path).await;
 
     info!("Started writing data to {path}");
 
@@ -135,12 +147,12 @@ pub(crate) async fn put_handler(
             }
             Err(e) => {
                 error!("Error reading chunk: {}", e);
+                storage.remove(&path);
+                remove_file(stored_paths, &path).await;
                 return StatusCode::BAD_REQUEST.into_response();
             }
         };
     }
-
-    add_file(stored_paths, &path).await;
     info!("Finished writing data to {path}");
 
     data.is_finished.store(true, Ordering::Release);

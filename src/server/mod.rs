@@ -2,9 +2,8 @@ use std::sync::{Arc};
 use dashmap::DashMap;
 use tower_http::cors::{CorsLayer};
 use tracing::{error, info};
-use crate::storage::{ChunkedStorage, PathStorage, StoredPaths, AppState};
+use crate::storage::{ChunkedStorage, PathStorage, AppState};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 mod routes;
 mod handlers;
@@ -12,7 +11,7 @@ mod runner;
 
 pub async  fn create_app(addr: &str) {
     let storage : ChunkedStorage = Arc::new(DashMap::new());
-    let stored_paths = StoredPaths::new(RwLock::new(PathStorage::new("".to_string())));
+    let stored_paths = PathStorage::new("".to_string());
 
     let state = AppState::new(storage, stored_paths);
     start_server(state, addr).await;
