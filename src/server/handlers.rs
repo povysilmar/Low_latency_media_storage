@@ -9,7 +9,6 @@ use futures_util::StreamExt;
 use tracing::{error, info, warn};
 use crate::storage::{ChunkedStorage, AppState, StoredData, add_file, get_subtree, remove_file, PathStorage};
 
-
 pub(crate) async fn route_handler(State(state): State<AppState>,
                                   method: Method,
                                   Path(path): Path<String>,

@@ -7,9 +7,11 @@ use tracing::warn;
 
 #[derive(Clone)]
 pub struct StoredData{
+    //přidat TTL pro async workera který bude mazat staré záznamy, kterých se dlouho nikdo nedotkl?
     pub chunks : Arc<RwLock<Vec<bytes::Bytes>>>,
     pub notifier : broadcast::Sender<usize>,
-    pub is_finished : Arc<AtomicBool>
+    pub is_finished : Arc<AtomicBool>,
+    //pub ttl : u8
 }
 
 impl StoredData{

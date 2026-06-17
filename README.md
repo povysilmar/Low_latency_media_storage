@@ -1,14 +1,78 @@
-Úlohu jsem si vybral, protože se nejvíce blížila problémům, kterým jsme se zabývali ve škole - řešení asynchronních I/O operací, návrh API, efektivní práce s pamětí..
+# Low-Latency HTTP Media Store (Rust)
 
-Samotné ukládání dat jsem pro požadavek read/write-heavy vyřešil pomocí DashMap. Ta mi i díky interní synchronizaci umožnila snadnou práci s paralelním přístupem k datům bez toho, aby se vlákna navzájem blokovala. Navíc díky jejímu shardování a efektivitě vyhledávání (O(1)) byla ideální pro scénář, kde očekáváme obrovské množství dat a časté aktualizace.
-V mapě je pod klíčem (URL cestou ke streamu) uložena struktura obsahující data ve formě Vec<bytes::Bytes>, kterou jsem vybral místo např. Vec<u8> pro minimalizaci kopírování dat, což nám umožní efektivnější přístup v Get Handleru.
+A high-performance, video-optimized HTTP object storage server built in Rust. Designed specifically for low-latency livestreaming (e.g., MPEG-DASH, HLS) with support for chunked transfer encoding and real-time data availability.
 
-Největší zásek jsem ovšem měl u problému, kdy se mi zasekával stream - respektive PUT handler, který občas neukončil zápis dat a nezměnil tak status části dat na finished. Problém byl v tom, že občas nebyl přijat zero-length chunk a tak nebyl příjem dat ukončen - server zůstal viset na stream.next().await. Po dlouhém bádání jsem objevil, že problém byl, že producent dat rovnou dělal half-close spojení, což způsobovalo, že server nedostal očekávaný zero-length chunk. Řešením byla konfigurace Hyper vrstvy tak, aby správně obsloužila ukončení HTTP spojení a problém odstranila.
+## Overview
 
-Řešení není zatím optimální, co se týče správy starších dat. Server aktuálně spoléhá na přijetí DELETE requestů. Pokud by ho klient neposlal, data zůstanou v paměti a mohla by následně způsobit její přetečení. Řešením by bylo přidání například nějakého asynchronního procesu, který by pravidelně kontroloval a odstraňoval starší data, která již nebudou potřebná.
+This project implements a highly concurrent, memory-only HTTP storage server conceptually similar to AWS Elemental MediaStore. It allows video encoders (like FFmpeg) to write data via HTTP `PUT` using chunked transfer encoding, while simultaneously allowing thousands of players to read the data via HTTP `GET` with minimal latency, even before the initial `PUT` request has finished.
 
-Z pohledu performance je řešení poměrně efektivní, díky snaze o minimalizaci kopírování dat a použití DashMap a bytes::Bytes. Ovšem pokud bych implementoval LIST metodu ze sekce NICE-TO-HAVE, bylo by třeba zvolit jinou, nebo vytvořit další doplňkovou datovou strukturu.
+## Key Features
 
-API je v aktuální verzi ovšem plně otevřené. Pro produkční nasazení by bylo třeba udělat autentizaci a nějakou autorizační logiku, kde na dané cestě může provádět změny či přidávat jen majitel streamu.
+* **Real-time Streaming:** Video segments are immediately available for `GET` requests the millisecond the first bytes are received.
+* **Custom Routing & Method:** Supports standard `PUT`, `GET`, and `DELETE`, plus a custom `LIST` method for optimized, hierarchical prefix searching of active streams.
+* **TCP Half-Close Support:** Custom integration with the Hyper HTTP runtime to properly handle `EOF` and TCP half-close signals from streaming clients (e.g., FFmpeg) without dropping connections.
 
-Úloha byla časově náročnější, především kvůli debugování problému se zasekáváním a také práci v novém prostředí. Research mi trval okolo 4 hodin, samotná implementace pak přibližně 10 hodin a debugování a řešení zmíněného problému tak 15.
+## Architecture Highlights
+
+This server was built from the ground up to handle a massively read-heavy workload (hundreds of encoders, tens of thousands of players) without bottlenecks.
+
+* **Dual-Storage Engine:**
+    * **Blob Storage:** Uses `DashMap` to store video chunks for O(1) access times during high-throughput `GET` and `PUT` operations.
+    * **Hierarchical Index:** Implements a custom directory tree using `BTreeMap` and `BTreeSet` with hand-over-hand `RwLock` synchronization. This allows for lightning-fast O(log N) prefix searches (for the `LIST` method) without blocking concurrent write operations.
+* **Zero-Copy Architecture:** Video data is stored and distributed using `bytes::Bytes`. When multiple clients request the same video stream, data is never duplicated in memory; only reference counters (`Arc`) are incremented.
+* **Lock-Free State Management:** Stream completion status is tracked using `AtomicBool` with precise memory ordering (`Acquire`/`Release`). This eliminates the need for software locks (`Mutex`) during the critical read-loop, maximizing CPU cache efficiency.
+
+## How to Run
+
+1. Clone the repository and run the server:
+```bash
+cargo run
+```
+2. Start a livestream using FFmpeg (simulating an encoder):
+```shell
+ffmpeg \
+   -loglevel verbose \
+   \
+   -re \
+   -f lavfi \
+   -i pal100bars=size=1280x720:rate=25 \
+   \
+   -vf "drawtext='text=T %{localtime\:%X.%N}\ | F %{frame_num}:\
+   fontsize=72:\
+   fontcolor=black:\
+   box=1:\
+   boxcolor=white:\
+   font=monospace:\
+   y=324:x=50:\
+   boxborderw=10:\
+   bordercolor=white'" \
+   \
+   -c:v libx264 \
+   -preset ultrafast \
+   -profile baseline \
+   -b:v 10M \
+   \
+   -dash_segment_type mp4 \
+   -ldash true \
+   -method PUT \
+   -window_size 20 \
+   -streaming true \
+   -seg_duration 15 \
+   -remove_at_exit true \
+   -target_latency 1s \
+   -use_timeline false \
+   -frag_type every_frame \
+   -utc_timing_url 'http://time.akamai.com?iso&amp;ms' \
+   -format_options 'movflags=cmaf' \
+   -timeout 0.5 \
+   -write_prft 1 \
+   \
+   http://127.0.0.1:8080/foo/bar/main.mpd
+```
+3. Watch the stream in a player (e.g. https://reference.dashif.org/dash.js/nightly/samples/dash-if-reference-player/index.html)
+   * Put the stream (e.g. http://127.0.0.1:8080/foo/bar/main.mpd) URL in the stream field.
+
+
+## Future Improvements
+* **Garbage Collection:** Implement an asynchronous background worker (TTL mechanism) to safely drop streams that haven't received a DELETE request or haven't been accessed in a specific timeframe.
+* **Authentication:** Add middleware for verifying encoder credentials and restricting PUT/DELETE access.
